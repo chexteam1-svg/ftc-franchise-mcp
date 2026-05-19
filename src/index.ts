@@ -14,7 +14,7 @@ import { z } from "zod";
 const SERVICE_KEY = process.env.FTC_SERVICE_KEY ?? "";
 const ENDPOINT = "https://apis.data.go.kr/1130000/FftcBrandFrcsStatsService/getBrandFrcsStats";
 const DEFAULT_ROWS = 20;
-const CURRENT_YEAR = 2023; // 공정위 데이터는 보통 2년 전 기준이 최신
+const CURRENT_YEAR = 2024; // 공정위 데이터는 보통 1~2년 전 기준이 최신
 
 // ── 공통 유틸 ──────────────────────────────────────────────────────────────────
 interface FrcsItem {
