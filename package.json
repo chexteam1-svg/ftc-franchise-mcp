@@ -1,0 +1,20 @@
+{
+  "name": "ftc-franchise-mcp-server",
+  "version": "1.0.0",
+  "description": "공정거래위원회 가맹사업 정보 MCP 서버 (data.go.kr)",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js http",
+    "start:stdio": "node dist/index.js",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "@types/node": "^22.0.0"
+  }
+}
