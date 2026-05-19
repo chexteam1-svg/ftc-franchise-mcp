@@ -266,7 +266,89 @@ function createMcpServer() {
   }
 );
 
-// ── 도구 3: 브랜드 비교 ────────────────────────────────────────────────────────
+// ── 도구 3: 가맹본부·브랜드·가맹점 개요 (전체 + 신규) ───────────────────────────
+  srv.registerTool(
+  "ftc_get_franchise_overview",
+  {
+    title: "가맹본부·브랜드·가맹점 개요 통계",
+    description:
+      "가맹본부 수, 브랜드 수, 가맹점 수의 전체 현황과 당해 연도 신규 등록 수를 한눈에 보여줍니다. " +
+      "전년도 데이터와 비교해 신규 등록 가맹본부 수·신규 등록 브랜드 수를 산출합니다. " +
+      "예) '2024년 신규 가맹본부는 몇 개?', '전체 브랜드 수와 신규 브랜드 수 알려줘'",
+    inputSchema: {
+      yr: yrSchema,
+      response_format: fmtSchema,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ yr, response_format }) => {
+    try {
+      // 현재 연도 전체 데이터 로드
+      async function fetchAll(year: string): Promise<FrcsItem[]> {
+        const all: FrcsItem[] = [];
+        let page = 1;
+        let total = 0;
+        do {
+          const data = await callApi({ pageNo: page, numOfRows: 100, yr: year });
+          all.push(...(data.items ?? []));
+          total = data.totalCount;
+          page++;
+        } while (all.length < total);
+        return all;
+      }
+
+      const prevYr = String(Number(yr) - 1);
+      const [curItems, prevItems] = await Promise.all([fetchAll(yr), fetchAll(prevYr)]);
+
+      if (!curItems.length) return { content: [{ type: "text", text: `${yr}년 데이터가 없습니다.` }] };
+
+      // 현재 연도 집계
+      const curCorps  = new Set(curItems.map(i => i.corpNm));
+      const curBrands = new Set(curItems.map(i => `${i.corpNm}::${i.brandNm}`));
+      const totalFrcs = curItems.reduce((s, i) => s + i.frcsCnt, 0);
+      const newFrcs   = curItems.reduce((s, i) => s + i.newFrcsRgsCnt, 0);
+      const endFrcs   = curItems.reduce((s, i) => s + i.ctrtEndCnt + i.ctrtCncltnCnt, 0);
+
+      // 전년도 집합 (신규 판별용)
+      const prevCorps  = new Set(prevItems.map(i => i.corpNm));
+      const prevBrands = new Set(prevItems.map(i => `${i.corpNm}::${i.brandNm}`));
+
+      // 신규 = 현재 연도에 있지만 전년도에 없는 것
+      const newCorpSet  = new Set([...curCorps].filter(c => !prevCorps.has(c)));
+      const newBrandSet = new Set([...curBrands].filter(b => !prevBrands.has(b)));
+
+      const stats = {
+        yr,
+        prevYr,
+        가맹본부: { 전체: curCorps.size, 신규: newCorpSet.size },
+        브랜드:   { 전체: curBrands.size, 신규: newBrandSet.size },
+        가맹점:   { 전체: totalFrcs, 신규신규등록: newFrcs, 계약종료: endFrcs },
+      };
+
+      if (response_format === "json") {
+        return { content: [{ type: "text", text: JSON.stringify(stats, null, 2) }] };
+      }
+
+      const lines = [
+        `## ${yr}년 가맹사업 전체 현황\n`,
+        `> 전년도(${prevYr}) 대비 신규 등록 수 포함\n`,
+        "| 구분 | 전체 | 신규 등록 | 비고 |",
+        "|------|-----:|--------:|------|",
+        `| 가맹본부 수 | **${curCorps.size.toLocaleString()}개** | **${newCorpSet.size.toLocaleString()}개** | ${prevYr}년에 없던 법인 기준 |`,
+        `| 브랜드 수   | **${curBrands.size.toLocaleString()}개** | **${newBrandSet.size.toLocaleString()}개** | ${prevYr}년에 없던 브랜드 기준 |`,
+        `| 가맹점 수   | **${totalFrcs.toLocaleString()}개** | **${newFrcs.toLocaleString()}개** | 당해 연도 신규 개점 |`,
+        "",
+        `> 계약 종료·취소: ${endFrcs.toLocaleString()}개`,
+      ];
+
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    } catch (e) {
+      return { content: [{ type: "text", text: handleError(e) }], isError: true };
+    }
+  }
+);
+
+// ── 도구 4: 브랜드 비교 ────────────────────────────────────────────────────────
   srv.registerTool(
   "ftc_compare_brands",
   {
