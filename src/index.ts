@@ -101,8 +101,8 @@ function fmtAmt(val: number): string {
   return `${val.toLocaleString()}만원`;
 }
 
-// ── MCP 서버 ──────────────────────────────────────────────────────────────────
-const server = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.0.0" });
+// ── MCP 서버 팩토리 ────────────────────────────────────────────────────────────
+// HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 
 const yrSchema = z.string().regex(/^\d{4}$/).default(String(CURRENT_YEAR))
   .describe(`기준연도 (예: '2023'). 기본값: ${CURRENT_YEAR}년`);
@@ -113,8 +113,12 @@ const pageSchema = {
   num_of_rows: z.number().int().min(1).max(100).default(DEFAULT_ROWS).describe("페이지당 건수 (최대 100)"),
 };
 
+// ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
+function createMcpServer() {
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.0.0" });
+
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
-server.registerTool(
+  srv.registerTool(
   "ftc_search_franchise_stats",
   {
     title: "브랜드별 가맹점 현황 검색",
@@ -189,7 +193,7 @@ server.registerTool(
 );
 
 // ── 도구 2: 업종별 집계 현황 ──────────────────────────────────────────────────
-server.registerTool(
+  srv.registerTool(
   "ftc_get_industry_summary",
   {
     title: "업종별 가맹점 집계 현황",
@@ -263,7 +267,7 @@ server.registerTool(
 );
 
 // ── 도구 3: 브랜드 비교 ────────────────────────────────────────────────────────
-server.registerTool(
+  srv.registerTool(
   "ftc_compare_brands",
   {
     title: "브랜드 가맹점 현황 비교",
@@ -312,6 +316,9 @@ server.registerTool(
   }
 );
 
+  return srv;
+}
+
 // ── 서버 실행 ──────────────────────────────────────────────────────────────────
 const transport_arg = process.argv[2];
 
@@ -319,7 +326,8 @@ if (transport_arg === "http") {
   const port = parseInt(process.env.PORT ?? process.argv[3] ?? "8765", 10);
   const httpServer = createServer(async (req, res) => {
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    await server.connect(transport);
+    const srv = createMcpServer(); // 요청마다 새 인스턴스 생성
+    await srv.connect(transport);
     await transport.handleRequest(req, res, await new Promise(resolve => {
       let body = "";
       req.on("data", chunk => body += chunk);
@@ -331,5 +339,5 @@ if (transport_arg === "http") {
   });
 } else {
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await createMcpServer().connect(transport);
 }
