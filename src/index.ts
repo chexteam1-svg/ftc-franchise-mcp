@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 /**
  * 공정거래위원회(FTC) 가맹사업 정보 MCP 서버
- * API: FftcBrandFrcsStatsService / getBrandFrcsStats (data.go.kr)
+ *
+ * data.go.kr 기관코드 1130000 서비스 (2026-08-28 확인)
+ *  - FftcBrandFrcsStatsService/getBrandFrcsStats   브랜드별 가맹점 현황      [활용신청 완료]
+ *  - FftcBrandRlsInfo2_Service/getBrandinfo        브랜드 목록·본부 식별정보  [활용신청 필요]
+ *  - FftcAreaIndutyAvrStatsService/getAreaInduty*  지역별 업종별 평균매출     [활용신청 필요]
+ *
+ * 정보공개서 목록/본문 조회는 API 유형이 LINK(XML 전용, 공정위 자체 시스템 제공)라
+ * apis.data.go.kr 로 직접 호출할 수 없다. data.go.kr 활용신청 후 제공되는
+ * 명세를 받아야 도구로 붙일 수 있다 — README 의 "정보공개서 API" 절 참고.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -12,16 +20,57 @@ import { z } from "zod";
 
 // ── 설정 ──────────────────────────────────────────────────────────────────────
 const SERVICE_KEY = process.env.FTC_SERVICE_KEY ?? "";
-const ENDPOINT = "https://apis.data.go.kr/1130000/FftcBrandFrcsStatsService/getBrandFrcsStats";
+const BASE = "https://apis.data.go.kr/1130000";
 const DEFAULT_ROWS = 20;
 const CURRENT_YEAR = 2024; // 공정위 데이터는 보통 1~2년 전 기준이 최신
 
-// ── 공통 유틸 ──────────────────────────────────────────────────────────────────
+// API 가 한 번에 허용하는 최대 건수. 11,834 는 INVALID_REQUEST_PARAMETER_ERROR,
+// 10,000 은 정상 — 전체 데이터(약 11.8천 건)를 2회 호출로 받는다.
+const MAX_ROWS = 10_000;
+
+// 연도별 데이터는 확정 통계라 자주 바뀌지 않는다. 6시간 캐시로 재조회를 없앤다.
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+interface ServiceMeta {
+  url: string;
+  name: string;
+  dataset: string; // data.go.kr 데이터셋 ID (활용신청 링크용)
+}
+
+const SVC: Record<string, ServiceMeta> = {
+  frcsStats: {
+    url: `${BASE}/FftcBrandFrcsStatsService/getBrandFrcsStats`,
+    name: "브랜드별 가맹점 현황 제공 서비스",
+    dataset: "15110241",
+  },
+  brandInfo: {
+    url: `${BASE}/FftcBrandRlsInfo2_Service/getBrandinfo`,
+    name: "브랜드 목록 정보 제공 서비스",
+    dataset: "15125467",
+  },
+  areaOut: {
+    url: `${BASE}/FftcAreaIndutyAvrStatsService/getAreaIndutyAvrOutStats`,
+    name: "지역별 업종별 평균 매출액 현황 (외식)",
+    dataset: "15110302",
+  },
+  areaWhrt: {
+    url: `${BASE}/FftcAreaIndutyAvrStatsService/getAreaIndutyAvrWhrtStats`,
+    name: "지역별 업종별 평균 매출액 현황 (도소매)",
+    dataset: "15110302",
+  },
+  areaSrvc: {
+    url: `${BASE}/FftcAreaIndutyAvrStatsService/getAreaIndutyAvrSrvcStats`,
+    name: "지역별 업종별 평균 매출액 현황 (서비스)",
+    dataset: "15110302",
+  },
+};
+
+// ── 응답 타입 ─────────────────────────────────────────────────────────────────
 interface FrcsItem {
   yr: string;
-  indutyLclasNm: string;
-  indutyMlsfcNm: string;
-  corpNm: string;
+  indutyLclasNm: string;  // 업종 대분류
+  indutyMlsfcNm: string;  // 업종 중분류
+  corpNm: string;         // 법인명
   brandNm: string;
   frcsCnt: number;        // 가맹점 수
   newFrcsRgsCnt: number;  // 신규 등록
@@ -32,16 +81,16 @@ interface FrcsItem {
   arUnitAvrgSlsAmt: number; // 면적단위 평균 매출액
 }
 
-interface ApiResponse {
-  resultCode: string;
-  resultMsg: string;
-  numOfRows: string;
-  pageNo: string;
-  totalCount: number;
-  items: FrcsItem[];
+// data.go.kr 게이트웨이 단계에서 반환하는 오류(활용신청 누락·트래픽 초과 등)
+class ApiAccessError extends Error {
+  constructor(public svc: ServiceMeta, public code: string, public errMsg: string) {
+    super(`${svc.name}: ${errMsg} (code ${code})`);
+    this.name = "ApiAccessError";
+  }
 }
 
-async function callApi(params: Record<string, string | number>): Promise<ApiResponse> {
+// ── 공통 유틸 ──────────────────────────────────────────────────────────────────
+async function callApi(svc: ServiceMeta, params: Record<string, string | number>): Promise<any> {
   if (!SERVICE_KEY) throw new Error("FTC_SERVICE_KEY 환경변수가 설정되지 않았습니다.");
 
   const query = new URLSearchParams({
@@ -50,47 +99,87 @@ async function callApi(params: Record<string, string | number>): Promise<ApiResp
     ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])),
   });
 
-  const resp = await fetch(`${ENDPOINT}?${query}`, { signal: AbortSignal.timeout(30_000) });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const resp = await fetch(`${svc.url}?${query}`, { signal: AbortSignal.timeout(60_000) });
+  const text = await resp.text();
 
-  const data = await resp.json() as ApiResponse;
-  if (data.resultCode !== "00") throw new Error(`API 오류 ${data.resultCode}: ${data.resultMsg}`);
+  let data: any = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    /* JSON 이 아니면 아래에서 XML/상태코드로 판정한다 */
+  }
+
+  // 활용신청 누락은 HTTP 403 + 오류 봉투로 온다. 상태코드보다 봉투를 먼저 봐야
+  // "HTTP 403" 대신 실제 원인(활용신청 필요)을 안내할 수 있다.
+  const hdr = data?.OpenAPI_ServiceResponse?.cmmMsgHeader;
+  if (hdr) {
+    throw new ApiAccessError(svc, String(hdr.returnReasonCode ?? "?"), String(hdr.errMsg ?? "알 수 없는 오류"));
+  }
+  // XML 로만 응답하는 서비스의 같은 봉투 대비
+  const xmlCode = text.match(/<returnReasonCode>\s*([0-9]+)\s*<\/returnReasonCode>/);
+  const xmlMsg = text.match(/<errMsg>\s*([^<]+)\s*<\/errMsg>/);
+  if (xmlCode) {
+    throw new ApiAccessError(svc, xmlCode[1], xmlMsg ? xmlMsg[1].trim() : "알 수 없는 오류");
+  }
+
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
+  if (!data) throw new Error(`JSON 파싱 실패 (XML 응답일 수 있음): ${text.slice(0, 200)}`);
+
+  if (data.resultCode !== undefined && data.resultCode !== "00") {
+    throw new Error(`API 오류 ${data.resultCode}: ${data.resultMsg}`);
+  }
   return data;
 }
 
-// 브랜드명으로 클라이언트 사이드 검색 (API가 brandNm 필터 미지원)
-async function searchByBrandName(brandNm: string, yr: string, maxResults = 20): Promise<{ items: FrcsItem[], searched: number, total: number }> {
-  const results: FrcsItem[] = [];
-  let page = 1;
-  let total = 0;
-  const keyword = brandNm.toLowerCase();
-
-  while (results.length < maxResults) {
-    const data = await callApi({ pageNo: page, numOfRows: 100, yr });
-    total = data.totalCount;
-    const items = data.items ?? [];
-    if (!items.length) break;
-
-    for (const item of items) {
-      if (item.brandNm.toLowerCase().includes(keyword)) {
-        results.push(item);
-        if (results.length >= maxResults) break;
-      }
-    }
-
-    const fetched = (page - 1) * 100 + items.length;
-    if (fetched >= total) break; // 전체 데이터 탐색
-    page++;
+// 서비스마다 응답 껍데기가 달라서 관용적으로 items 를 꺼낸다
+function extractItems(data: any): any[] {
+  const cands = [
+    data?.items,
+    data?.items?.item,
+    data?.body?.items,
+    data?.body?.items?.item,
+    data?.response?.body?.items,
+    data?.response?.body?.items?.item,
+  ];
+  for (const c of cands) {
+    if (Array.isArray(c)) return c;
+    if (c && typeof c === "object") return [c]; // 1건일 때 배열로 안 감싸는 서비스 대비
   }
+  return [];
+}
 
-  return { items: results, searched: Math.min(page * 100, total), total };
+function extractTotal(data: any): number {
+  const raw = data?.totalCount ?? data?.body?.totalCount ?? data?.response?.body?.totalCount ?? 0;
+  return Number(raw) || 0;
 }
 
 function handleError(e: unknown): string {
+  if (e instanceof ApiAccessError) {
+    const link = `https://www.data.go.kr/data/${e.svc.dataset}/openapi.do`;
+    if (e.code === "30") {
+      return [
+        `⚠️ **${e.svc.name}** 는 이 API 키에 활용신청이 되어 있지 않습니다 (등록되지 않은 서비스키).`,
+        "",
+        "data.go.kr 은 서비스마다 활용신청이 따로 필요합니다. 해결 방법:",
+        `1. ${link} 접속`,
+        "2. **[활용신청]** 클릭 — 개발단계는 자동승인이라 즉시 사용 가능",
+        "3. 승인 후 같은 인증키로 다시 호출",
+        "",
+        "> 이미 신청했다면 발급 직후 몇 분간 반영이 늦을 수 있습니다.",
+      ].join("\n");
+    }
+    if (e.code === "22") return `⚠️ 호출 한도 초과 (${e.svc.name}). 개발계정 일일 10,000건이 소진됐습니다. 자정 이후 재시도하거나 운영계정 신청이 필요합니다.`;
+    if (e.code === "31") return `⚠️ 활용신청 기간 만료 (${e.svc.name}). ${link} 에서 연장 신청하세요.`;
+    if (e.code === "32") return `⚠️ 등록되지 않은 IP (${e.svc.name}). 활용신청 시 등록한 IP 와 호출 IP 가 다릅니다.`;
+    if (e.code === "20") return `⚠️ 서비스 접근 거부 (${e.svc.name}). ${link} 에서 승인 상태를 확인하세요.`;
+    if (e.code === "12") return `⚠️ 폐기된 서비스입니다 (${e.svc.name}). 엔드포인트가 변경됐을 수 있습니다.`;
+    return `⚠️ ${e.svc.name} 오류: ${e.errMsg} (code ${e.code})`;
+  }
   if (e instanceof Error) {
     if (e.message.includes("FTC_SERVICE_KEY")) return `⚠️ 설정 오류: ${e.message}`;
     if (e.message.includes("HTTP 401")) return "⚠️ 인증 오류: API 키가 올바르지 않습니다.";
     if (e.message.includes("HTTP 429")) return "⚠️ 호출 한도 초과: 잠시 후 다시 시도하세요.";
+    if (e.name === "TimeoutError") return "⚠️ 응답 시간 초과 (60초). data.go.kr 이 느린 상태일 수 있습니다.";
     return `⚠️ ${e.message}`;
   }
   return `⚠️ 알 수 없는 오류: ${String(e)}`;
@@ -101,21 +190,91 @@ function fmtAmt(val: number): string {
   return `${val.toLocaleString()}만원`;
 }
 
-// ── MCP 서버 팩토리 ────────────────────────────────────────────────────────────
-// HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
+// 응답 필드명을 모르는 서비스용 — 값이 있는 필드만 그대로 나열한다
+function renderFields(item: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(item)) {
+    if (v === null || v === undefined || v === "" || v === 0) continue;
+    out.push(`- **${k}**: ${String(v)}`);
+  }
+  return out;
+}
 
+// ── 연도별 전체 데이터 캐시 ────────────────────────────────────────────────────
+// API 가 brandNm·corpNm·indutyLclasNm 필터를 전혀 지원하지 않아(2026-08-28 검증)
+// 검색은 전량을 받아 클라이언트에서 필터링해야 한다. 과거에는 100건씩 119회를
+// 순차 호출해 약 50초가 걸렸다 — MAX_ROWS 페이징 + 캐시로 2회 호출·수초로 줄인다.
+interface YearData {
+  items: FrcsItem[];
+  total: number;
+  loadedAt: number;
+  apiCalls: number;
+}
+
+const yearCache = new Map<string, YearData>();
+const inflight = new Map<string, Promise<YearData>>();
+
+async function loadYear(yr: string): Promise<YearData> {
+  const hit = yearCache.get(yr);
+  if (hit && Date.now() - hit.loadedAt < CACHE_TTL_MS) return { ...hit, apiCalls: 0 };
+
+  // 같은 연도를 동시에 요청하면 진행 중인 호출에 합류한다 (추가 호출 0회)
+  const pending = inflight.get(yr);
+  if (pending) return { ...(await pending), apiCalls: 0 };
+
+  const task = (async (): Promise<YearData> => {
+    const first = await callApi(SVC.frcsStats, { pageNo: 1, numOfRows: MAX_ROWS, yr });
+    const total = extractTotal(first);
+    const items: FrcsItem[] = [...(extractItems(first) as FrcsItem[])];
+    let apiCalls = 1;
+
+    const pages = total > 0 ? Math.ceil(total / MAX_ROWS) : 1;
+    if (pages > 1) {
+      const rest = await Promise.all(
+        Array.from({ length: pages - 1 }, (_, k) => k + 2).map(p =>
+          callApi(SVC.frcsStats, { pageNo: p, numOfRows: MAX_ROWS, yr })
+        )
+      );
+      apiCalls += rest.length;
+      for (const r of rest) items.push(...(extractItems(r) as FrcsItem[]));
+    }
+
+    const entry: YearData = { items, total, loadedAt: Date.now(), apiCalls };
+    yearCache.set(yr, entry);
+    return entry;
+  })();
+
+  inflight.set(yr, task);
+  try {
+    return await task;
+  } finally {
+    inflight.delete(yr);
+  }
+}
+
+function cacheNote(d: YearData, matched?: number): string {
+  const src = d.apiCalls === 0 ? "캐시" : `API ${d.apiCalls}회 호출`;
+  const scope = `전체 ${d.total.toLocaleString()}건 전수 검색`;
+  return matched === undefined
+    ? `> ${scope} · ${src}`
+    : `> ${scope} → ${matched.toLocaleString()}건 일치 · ${src}`;
+}
+
+// ── 공통 입력 스키마 ───────────────────────────────────────────────────────────
 const yrSchema = z.string().regex(/^\d{4}$/).default(String(CURRENT_YEAR))
   .describe(`기준연도 (예: '2023'). 기본값: ${CURRENT_YEAR}년`);
 const fmtSchema = z.enum(["markdown", "json"]).default("markdown")
   .describe("출력 형식: markdown(기본) 또는 json");
 const pageSchema = {
   page_no: z.number().int().min(1).default(1).describe("페이지 번호"),
-  num_of_rows: z.number().int().min(1).max(100).default(DEFAULT_ROWS).describe("페이지당 건수 (최대 100)"),
+  num_of_rows: z.number().int().min(1).max(1000).default(DEFAULT_ROWS)
+    .describe("표시 건수 (최대 1000). 전체 데이터를 캐시해두고 잘라 보여주므로 크게 줘도 추가 호출이 없습니다."),
 };
 
 // ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
+// HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 function createMcpServer() {
-  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.0.0" });
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.1.0" });
 
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
   srv.registerTool(
@@ -125,9 +284,11 @@ function createMcpServer() {
     description:
       "공정거래위원회 브랜드별 가맹점 현황을 조회합니다. " +
       "브랜드명·업종·연도로 필터링할 수 있으며, 가맹점 수·신규개점·폐점·평균매출액 등을 반환합니다. " +
-      "예) '치킨' 브랜드의 2023년 가맹점 현황, 외식업 전체 현황 등.",
+      "브랜드명 검색은 해당 연도 전체 데이터를 전수 대조합니다. " +
+      "예) '치킨' 브랜드의 2024년 가맹점 현황, 외식업 전체 현황 등.",
     inputSchema: {
       brand_nm: z.string().max(100).optional().describe("브랜드명 검색어 (부분 검색, 예: '치킨', '맥도날드')"),
+      corp_nm: z.string().max(100).optional().describe("법인명 검색어 (부분 검색, 예: '보돌')"),
       induty_lclas_nm: z.string().max(20).optional().describe("업종대분류 필터 (예: '외식', '도소매', '서비스')"),
       yr: yrSchema,
       ...pageSchema,
@@ -135,41 +296,40 @@ function createMcpServer() {
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
-  async ({ brand_nm, induty_lclas_nm, yr, page_no, num_of_rows, response_format }) => {
+  async ({ brand_nm, corp_nm, induty_lclas_nm, yr, page_no, num_of_rows, response_format }) => {
     try {
-      let items: FrcsItem[];
-      let total: number;
-      let hasMore = false;
-      let searchNote = "";
+      const data = await loadYear(yr);
+      let rows = data.items;
 
       if (brand_nm) {
-        // 브랜드명 검색: 클라이언트 사이드 필터링
-        const result = await searchByBrandName(brand_nm, yr, num_of_rows);
-        items = result.items;
-        total = result.items.length;
-        searchNote = `\n> 최대 ${result.searched.toLocaleString()}건 탐색 (전체 ${result.total.toLocaleString()}건 중)\n`;
-      } else {
-        // 브랜드명 없으면 페이지 조회
-        const data = await callApi({ pageNo: page_no, numOfRows: num_of_rows, yr });
-        items = data.items ?? [];
-        total = data.totalCount;
-        hasMore = (page_no - 1) * num_of_rows + items.length < total;
+        const kw = brand_nm.toLowerCase();
+        rows = rows.filter(i => i.brandNm?.toLowerCase().includes(kw));
       }
-
-      // 업종 필터 (클라이언트 사이드)
+      if (corp_nm) {
+        const kw = corp_nm.toLowerCase();
+        rows = rows.filter(i => i.corpNm?.toLowerCase().includes(kw));
+      }
       if (induty_lclas_nm) {
-        items = items.filter(i => i.indutyLclasNm?.includes(induty_lclas_nm));
+        rows = rows.filter(i => i.indutyLclasNm?.includes(induty_lclas_nm));
       }
 
-      if (!items.length) return { content: [{ type: "text", text: "검색 결과가 없습니다." }] };
+      const matched = rows.length;
+      const start = (page_no - 1) * num_of_rows;
+      const items = rows.slice(start, start + num_of_rows);
+      const hasMore = start + items.length < matched;
+
+      if (!items.length) {
+        return { content: [{ type: "text", text: `검색 결과가 없습니다.\n\n${cacheNote(data, matched)}` }] };
+      }
 
       if (response_format === "json") {
-        return { content: [{ type: "text", text: JSON.stringify({ total, count: items.length, page_no, yr, items }, null, 2) }] };
+        return { content: [{ type: "text", text: JSON.stringify({ yr, total: data.total, matched, count: items.length, page_no, items }, null, 2) }] };
       }
 
       const lines: string[] = [
         `## 브랜드별 가맹점 현황 (${yr}년)\n`,
-        `총 **${total.toLocaleString()}건** | ${items.length}건 표시${hasMore ? `\n> 다음 페이지: \`page_no=${page_no + 1}\`` : ""}${searchNote}`,
+        `**${matched.toLocaleString()}건** 중 ${items.length}건 표시${hasMore ? ` — 다음 페이지: \`page_no=${page_no + 1}\`` : ""}`,
+        cacheNote(data, matched),
         "",
       ];
 
@@ -199,7 +359,8 @@ function createMcpServer() {
     title: "업종별 가맹점 집계 현황",
     description:
       "특정 연도의 업종별 가맹점 통계를 집계해 반환합니다. " +
-      "외식·도소매·서비스 등 업종별 전체 브랜드 수, 총 가맹점 수, 평균 매출액 등을 요약합니다.",
+      "외식·도소매·서비스 등 업종별 전체 브랜드 수, 총 가맹점 수, 평균 매출액 등을 요약합니다. " +
+      "해당 연도 전체 데이터를 전수 집계합니다.",
     inputSchema: {
       yr: yrSchema,
       response_format: fmtSchema,
@@ -208,22 +369,11 @@ function createMcpServer() {
   },
   async ({ yr, response_format }) => {
     try {
-      // 전체 데이터를 모아서 집계 (최대 1000건씩 페이지)
-      const allItems: FrcsItem[] = [];
-      let page = 1;
-      let total = 0;
-      do {
-        const data = await callApi({ pageNo: page, numOfRows: 100, yr });
-        allItems.push(...(data.items ?? []));
-        total = data.totalCount;
-        page++;
-      } while (allItems.length < total); // 전체 데이터 집계
+      const data = await loadYear(yr);
+      if (!data.items.length) return { content: [{ type: "text", text: "데이터가 없습니다." }] };
 
-      if (!allItems.length) return { content: [{ type: "text", text: "데이터가 없습니다." }] };
-
-      // 업종대분류별 집계
       const byInduty = new Map<string, { brands: Set<string>, frcsCnt: number, avrgSlsAmts: number[], newCnt: number, endCnt: number }>();
-      for (const item of allItems) {
+      for (const item of data.items) {
         const key = item.indutyLclasNm;
         if (!byInduty.has(key)) byInduty.set(key, { brands: new Set(), frcsCnt: 0, avrgSlsAmts: [], newCnt: 0, endCnt: 0 });
         const g = byInduty.get(key)!;
@@ -246,17 +396,18 @@ function createMcpServer() {
         .sort((a, b) => b.총가맹점수 - a.총가맹점수);
 
       if (response_format === "json") {
-        return { content: [{ type: "text", text: JSON.stringify({ yr, note: `상위 ${allItems.length}건 기준`, summary }, null, 2) }] };
+        return { content: [{ type: "text", text: JSON.stringify({ yr, rows: data.items.length, total: data.total, summary }, null, 2) }] };
       }
 
       const lines = [
         `## 업종별 가맹점 집계 (${yr}년)\n`,
-        `*상위 ${allItems.length}건 기준 — 전체 ${total.toLocaleString()}건 중*\n`,
+        cacheNote(data),
+        "",
         "| 업종 | 브랜드 수 | 총 가맹점 | 신규 | 종료 | 평균매출(만원) |",
         "|------|--------:|--------:|----:|----:|------------:|",
       ];
       for (const s of summary) {
-        lines.push(`| ${s.업종} | ${s.브랜드수.toLocaleString()} | ${s.총가맹점수.toLocaleString()} | ${s.신규} | ${s.종료} | ${s.평균매출액 ? s.평균매출액.toLocaleString() : "-"} |`);
+        lines.push(`| ${s.업종} | ${s.브랜드수.toLocaleString()} | ${s.총가맹점수.toLocaleString()} | ${s.신규.toLocaleString()} | ${s.종료.toLocaleString()} | ${s.평균매출액 ? s.평균매출액.toLocaleString() : "-"} |`);
       }
 
       return { content: [{ type: "text", text: lines.join("\n") }] };
@@ -283,37 +434,20 @@ function createMcpServer() {
   },
   async ({ yr, response_format }) => {
     try {
-      // 현재 연도 전체 데이터 로드
-      async function fetchAll(year: string): Promise<FrcsItem[]> {
-        const all: FrcsItem[] = [];
-        let page = 1;
-        let total = 0;
-        do {
-          const data = await callApi({ pageNo: page, numOfRows: 100, yr: year });
-          all.push(...(data.items ?? []));
-          total = data.totalCount;
-          page++;
-        } while (all.length < total);
-        return all;
-      }
-
       const prevYr = String(Number(yr) - 1);
-      const [curItems, prevItems] = await Promise.all([fetchAll(yr), fetchAll(prevYr)]);
+      const [cur, prev] = await Promise.all([loadYear(yr), loadYear(prevYr)]);
 
-      if (!curItems.length) return { content: [{ type: "text", text: `${yr}년 데이터가 없습니다.` }] };
+      if (!cur.items.length) return { content: [{ type: "text", text: `${yr}년 데이터가 없습니다.` }] };
 
-      // 현재 연도 집계
-      const curCorps  = new Set(curItems.map(i => i.corpNm));
-      const curBrands = new Set(curItems.map(i => `${i.corpNm}::${i.brandNm}`));
-      const totalFrcs = curItems.reduce((s, i) => s + i.frcsCnt, 0);
-      const newFrcs   = curItems.reduce((s, i) => s + i.newFrcsRgsCnt, 0);
-      const endFrcs   = curItems.reduce((s, i) => s + i.ctrtEndCnt + i.ctrtCncltnCnt, 0);
+      const curCorps  = new Set(cur.items.map(i => i.corpNm));
+      const curBrands = new Set(cur.items.map(i => `${i.corpNm}::${i.brandNm}`));
+      const totalFrcs = cur.items.reduce((s, i) => s + i.frcsCnt, 0);
+      const newFrcs   = cur.items.reduce((s, i) => s + i.newFrcsRgsCnt, 0);
+      const endFrcs   = cur.items.reduce((s, i) => s + i.ctrtEndCnt + i.ctrtCncltnCnt, 0);
 
-      // 전년도 집합 (신규 판별용)
-      const prevCorps  = new Set(prevItems.map(i => i.corpNm));
-      const prevBrands = new Set(prevItems.map(i => `${i.corpNm}::${i.brandNm}`));
+      const prevCorps  = new Set(prev.items.map(i => i.corpNm));
+      const prevBrands = new Set(prev.items.map(i => `${i.corpNm}::${i.brandNm}`));
 
-      // 신규 = 현재 연도에 있지만 전년도에 없는 것
       const newCorpSet  = new Set([...curCorps].filter(c => !prevCorps.has(c)));
       const newBrandSet = new Set([...curBrands].filter(b => !prevBrands.has(b)));
 
@@ -322,7 +456,7 @@ function createMcpServer() {
         prevYr,
         가맹본부: { 전체: curCorps.size, 신규: newCorpSet.size },
         브랜드:   { 전체: curBrands.size, 신규: newBrandSet.size },
-        가맹점:   { 전체: totalFrcs, 신규신규등록: newFrcs, 계약종료: endFrcs },
+        가맹점:   { 전체: totalFrcs, 신규등록: newFrcs, 계약종료: endFrcs },
       };
 
       if (response_format === "json") {
@@ -331,7 +465,9 @@ function createMcpServer() {
 
       const lines = [
         `## ${yr}년 가맹사업 전체 현황\n`,
-        `> 전년도(${prevYr}) 대비 신규 등록 수 포함\n`,
+        `> 전년도(${prevYr}) 대비 신규 등록 수 포함`,
+        `> ${yr}년 ${cur.total.toLocaleString()}건 · ${prevYr}년 ${prev.total.toLocaleString()}건 전수 대조 · API ${(cur.apiCalls + prev.apiCalls)}회 호출`,
+        "",
         "| 구분 | 전체 | 신규 등록 | 비고 |",
         "|------|-----:|--------:|------|",
         `| 가맹본부 수 | **${curCorps.size.toLocaleString()}개** | **${newCorpSet.size.toLocaleString()}개** | ${prevYr}년에 없던 법인 기준 |`,
@@ -368,33 +504,238 @@ function createMcpServer() {
       const names = brand_names.split(",").map(n => n.trim()).filter(Boolean);
       if (!names.length) return { content: [{ type: "text", text: "브랜드명을 입력해주세요." }] };
 
+      const data = await loadYear(yr);
       const results: FrcsItem[] = [];
+      const missing: string[] = [];
+
       for (const name of names) {
-        const { items } = await searchByBrandName(name, yr, 5);
-        // 정확 일치 우선, 없으면 첫 번째 결과
-        const match = items.find(i => i.brandNm === name) ?? items[0];
+        const kw = name.toLowerCase();
+        const hits = data.items.filter(i => i.brandNm?.toLowerCase().includes(kw));
+        // 정확 일치 우선, 없으면 가맹점 수가 가장 많은 후보
+        const match = hits.find(i => i.brandNm === name)
+          ?? hits.sort((a, b) => b.frcsCnt - a.frcsCnt)[0];
         if (match) results.push(match);
+        else missing.push(name);
       }
 
-      if (!results.length) return { content: [{ type: "text", text: "검색된 브랜드가 없습니다." }] };
+      if (!results.length) return { content: [{ type: "text", text: `검색된 브랜드가 없습니다.\n\n${cacheNote(data)}` }] };
 
       if (response_format === "json") {
-        return { content: [{ type: "text", text: JSON.stringify({ yr, brands: results }, null, 2) }] };
+        return { content: [{ type: "text", text: JSON.stringify({ yr, brands: results, missing }, null, 2) }] };
       }
 
       const lines = [
         `## 브랜드 비교 (${yr}년)\n`,
+        cacheNote(data),
+        "",
         "| 브랜드 | 업종 | 법인명 | 가맹점 수 | 신규 | 종료 | 평균매출 |",
         "|--------|------|--------|--------:|----:|----:|-------:|",
       ];
       for (const r of results) {
         lines.push(`| **${r.brandNm}** | ${r.indutyLclasNm} | ${r.corpNm} | ${r.frcsCnt.toLocaleString()} | ${r.newFrcsRgsCnt} | ${r.ctrtEndCnt + r.ctrtCncltnCnt} | ${fmtAmt(r.avrgSlsAmt)} |`);
       }
+      if (missing.length) lines.push("", `> 찾지 못한 브랜드: ${missing.join(", ")}`);
 
       return { content: [{ type: "text", text: lines.join("\n") }] };
     } catch (e) {
       return { content: [{ type: "text", text: handleError(e) }], isError: true };
     }
+  }
+);
+
+// ── 도구 5: 브랜드 등록 정보 (가맹본부 식별정보) ─────────────────────────────────
+  srv.registerTool(
+  "ftc_get_brand_registry",
+  {
+    title: "브랜드 등록 정보 (가맹본부 식별정보)",
+    description:
+      "공정위 가맹정보 브랜드 목록에서 가맹본부의 식별정보를 조회합니다. " +
+      "사업자등록번호·법인등록번호·가맹본부대표자명·브랜드관리번호·가맹사업개시일자·주요상품명 등 " +
+      "정보공개서의 '가맹본부 일반현황'에 해당하는 항목입니다. " +
+      "가맹 검토·제휴 실사에서 등록 여부와 본부 실체를 확인할 때 사용합니다. " +
+      "⚠️ 별도 활용신청이 필요한 서비스입니다 — 미신청 시 신청 방법을 안내합니다.",
+    inputSchema: {
+      keyword: z.string().max(100).optional()
+        .describe("브랜드명·법인명·대표자명 등 아무 항목에나 부분 일치하는 검색어 (예: '보돌', '미역')"),
+      yr: yrSchema,
+      scan_rows: z.number().int().min(1).max(10_000).default(10_000)
+        .describe("한 번에 받아 훑을 최대 건수 (기본 10,000 = API 1회 최대치)"),
+      ...pageSchema,
+      response_format: fmtSchema,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ keyword, yr, scan_rows, page_no, num_of_rows, response_format }) => {
+    try {
+      const data = await callApi(SVC.brandInfo, { pageNo: 1, numOfRows: scan_rows, yr });
+      let rows = extractItems(data);
+      const total = extractTotal(data) || rows.length;
+
+      if (keyword) {
+        const kw = keyword.toLowerCase();
+        rows = rows.filter(r => JSON.stringify(r).toLowerCase().includes(kw));
+      }
+
+      const matched = rows.length;
+      const start = (page_no - 1) * num_of_rows;
+      const items = rows.slice(start, start + num_of_rows);
+
+      if (!items.length) return { content: [{ type: "text", text: `검색 결과가 없습니다. (${yr}년 전체 ${total.toLocaleString()}건 중 ${scan_rows.toLocaleString()}건 훑음)` }] };
+
+      if (response_format === "json") {
+        return { content: [{ type: "text", text: JSON.stringify({ yr, total, matched, count: items.length, items }, null, 2) }] };
+      }
+
+      const lines = [
+        `## 브랜드 등록 정보 (${yr}년)\n`,
+        `**${matched.toLocaleString()}건** 중 ${items.length}건 표시 · 전체 ${total.toLocaleString()}건`,
+        "",
+      ];
+      for (const item of items) {
+        const name = (item.brandNm ?? item.brandName ?? item.BRAND_NM ?? "(브랜드명 미확인)") as string;
+        lines.push(`### ${name}`, ...renderFields(item as Record<string, unknown>), "");
+      }
+
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    } catch (e) {
+      return { content: [{ type: "text", text: handleError(e) }], isError: true };
+    }
+  }
+);
+
+// ── 도구 6: 지역별 업종별 평균 매출액 ──────────────────────────────────────────
+  srv.registerTool(
+  "ftc_get_area_avg_sales",
+  {
+    title: "지역별 업종별 평균 매출액 현황",
+    description:
+      "연도·업종대분류 기준으로 지역별 가맹점 평균매출액과 면적단위 평균매출액을 조회합니다. " +
+      "정보공개서의 '지역별 가맹점 평균매출액' 항목에 대응하는 통계로, 상권·입지 비교에 사용합니다. " +
+      "⚠️ 별도 활용신청이 필요한 서비스입니다 — 미신청 시 신청 방법을 안내합니다.",
+    inputSchema: {
+      induty: z.enum(["외식", "도소매", "서비스"]).default("외식")
+        .describe("업종 대분류 — 외식/도소매/서비스 중 하나 (서비스별로 오퍼레이션이 다릅니다)"),
+      yr: yrSchema,
+      induty_lclas_cd: z.string().max(20).optional()
+        .describe("업종 대분류코드 (API 가 요구할 경우 지정)"),
+      num_of_rows: z.number().int().min(1).max(1000).default(100).describe("조회 건수"),
+      response_format: fmtSchema,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ induty, yr, induty_lclas_cd, num_of_rows, response_format }) => {
+    const svc = induty === "외식" ? SVC.areaOut : induty === "도소매" ? SVC.areaWhrt : SVC.areaSrvc;
+    try {
+      const params: Record<string, string | number> = { pageNo: 1, numOfRows: num_of_rows, yr };
+      if (induty_lclas_cd) params.indutyLclasCd = induty_lclas_cd;
+
+      const data = await callApi(svc, params);
+      const items = extractItems(data);
+      const total = extractTotal(data) || items.length;
+
+      if (!items.length) return { content: [{ type: "text", text: `${yr}년 ${induty} 데이터가 없습니다.` }] };
+
+      if (response_format === "json") {
+        return { content: [{ type: "text", text: JSON.stringify({ yr, induty, total, count: items.length, items }, null, 2) }] };
+      }
+
+      const lines = [
+        `## 지역별 평균 매출액 — ${induty} (${yr}년)\n`,
+        `전체 ${total.toLocaleString()}건 중 ${items.length}건 표시`,
+        "",
+      ];
+      for (const item of items) {
+        const area = (item.areaNm ?? item.ctprvnNm ?? item.arNm ?? "(지역 미확인)") as string;
+        lines.push(`### ${area}`, ...renderFields(item as Record<string, unknown>), "");
+      }
+
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    } catch (e) {
+      return { content: [{ type: "text", text: handleError(e) }], isError: true };
+    }
+  }
+);
+
+// ── 도구 7: API 접근 상태 진단 ─────────────────────────────────────────────────
+  srv.registerTool(
+  "ftc_check_api_access",
+  {
+    title: "API 접근 상태 진단",
+    description:
+      "이 서버가 쓰는 data.go.kr 서비스별로 인증키가 실제로 통하는지 하나씩 호출해 확인합니다. " +
+      "'MCP 가 안 된다' 싶을 때 서버 연결 문제인지, 특정 서비스 활용신청 누락인지, " +
+      "트래픽 초과인지 구분하는 데 사용합니다.",
+    inputSchema: {
+      yr: yrSchema,
+      response_format: fmtSchema,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ yr, response_format }) => {
+    const targets: Array<[string, ServiceMeta]> = [
+      ["브랜드별 가맹점 현황", SVC.frcsStats],
+      ["브랜드 목록 정보", SVC.brandInfo],
+      ["지역별 평균매출 (외식)", SVC.areaOut],
+      ["지역별 평균매출 (도소매)", SVC.areaWhrt],
+      ["지역별 평균매출 (서비스)", SVC.areaSrvc],
+    ];
+
+    const results: Array<{ 서비스: string; 상태: string; 상세: string; 활용신청: string }> = [];
+
+    for (const [label, svc] of targets) {
+      let 상태 = "✅ 정상";
+      let 상세 = "";
+      try {
+        const d = await callApi(svc, { pageNo: 1, numOfRows: 1, yr });
+        상세 = `전체 ${extractTotal(d).toLocaleString()}건`;
+      } catch (e) {
+        if (e instanceof ApiAccessError) {
+          상태 = e.code === "30" ? "❌ 활용신청 필요" : `❌ ${e.errMsg}`;
+          상세 = `code ${e.code}`;
+        } else {
+          상태 = "❌ 호출 실패";
+          상세 = e instanceof Error ? e.message.slice(0, 120) : String(e);
+        }
+      }
+      results.push({
+        서비스: label,
+        상태,
+        상세,
+        활용신청: `https://www.data.go.kr/data/${svc.dataset}/openapi.do`,
+      });
+    }
+
+    const keyState = SERVICE_KEY
+      ? `설정됨 (${SERVICE_KEY.slice(0, 6)}…${SERVICE_KEY.slice(-4)}, ${SERVICE_KEY.length}자)`
+      : "**미설정** — FTC_SERVICE_KEY 환경변수를 확인하세요";
+
+    if (response_format === "json") {
+      return { content: [{ type: "text", text: JSON.stringify({ yr, serviceKey: keyState, results }, null, 2) }] };
+    }
+
+    const lines = [
+      `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
+      `- 서버 버전: **1.1.0**`,
+      `- 인증키: ${keyState}`,
+      `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
+      "",
+      "| 서비스 | 상태 | 상세 |",
+      "|--------|------|------|",
+    ];
+    for (const r of results) lines.push(`| ${r.서비스} | ${r.상태} | ${r.상세} |`);
+
+    const needApply = results.filter(r => r.상태.includes("활용신청"));
+    if (needApply.length) {
+      lines.push("", "### 활용신청이 필요한 서비스", "");
+      for (const r of needApply) lines.push(`- ${r.서비스} → ${r.활용신청} 에서 **[활용신청]** (개발단계 자동승인)`);
+    }
+    lines.push(
+      "",
+      "> 정보공개서 목록/본문 조회 API 는 유형이 LINK(XML 전용, 공정위 자체 시스템 제공)라",
+      "> apis.data.go.kr 로 직접 호출할 수 없습니다. data.go.kr 활용신청 후 받는 명세가 있어야 도구로 붙습니다.",
+    );
+
+    return { content: [{ type: "text", text: lines.join("\n") }] };
   }
 );
 
@@ -406,7 +747,34 @@ const transport_arg = process.argv[2];
 
 if (transport_arg === "http") {
   const port = parseInt(process.env.PORT ?? process.argv[3] ?? "8765", 10);
+
+  // 공개 호스트에 올릴 때는 반드시 토큰을 걸어야 한다. 토큰이 없으면 누구나
+  // 이 서버를 통해 인증키의 일일 트래픽을 소진시킬 수 있다.
+  const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN ?? "";
+  if (!AUTH_TOKEN) {
+    process.stderr.write(
+      "[경고] MCP_AUTH_TOKEN 이 없습니다 — 인증 없이 열립니다. " +
+      "공개 호스트에 배포할 때는 MCP_AUTH_TOKEN 을 설정하세요.\n"
+    );
+  }
+
   const httpServer = createServer(async (req, res) => {
+    // 헬스체크는 인증 없이 응답한다 — Traefik·로드밸런서가 찔러볼 수 있어야 한다
+    if (req.method === "GET" && req.url?.startsWith("/healthz")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, version: "1.1.0", cachedYears: [...yearCache.keys()] }));
+      return;
+    }
+
+    if (AUTH_TOKEN) {
+      const auth = req.headers["authorization"];
+      if (auth !== `Bearer ${AUTH_TOKEN}`) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+    }
+
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     const srv = createMcpServer(); // 요청마다 새 인스턴스 생성
     await srv.connect(transport);
@@ -417,7 +785,7 @@ if (transport_arg === "http") {
     }));
   });
   httpServer.listen(port, "0.0.0.0", () => {
-    process.stderr.write(`FTC MCP server running on port ${port}\n`);
+    process.stderr.write(`FTC MCP server v1.1.0 running on port ${port}\n`);
   });
 } else {
   const transport = new StdioServerTransport();

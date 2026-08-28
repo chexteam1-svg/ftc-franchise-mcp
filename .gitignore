@@ -1,3 +1,6 @@
 node_modules/
 dist/
 *.bat
+start.bat.legacy-*
+deploy/.env
+.env

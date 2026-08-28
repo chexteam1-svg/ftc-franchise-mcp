@@ -1,0 +1,50 @@
+# FTC 가맹사업 MCP — Hostinger VPS(srv1686595.hstgr.cloud) 의 기존 Traefik 뒤에 붙이는 구성
+#
+# 전제 (2026-08-28 확인)
+#   - traefik-traefik-1 이 network_mode: host 로 80/443 리슨
+#   - --providers.docker=true, --providers.docker.exposedbydefault=false
+#   - certificatesresolvers.letsencrypt (HTTP-01 challenge)
+#
+# ⚠️ 이 VPS 는 다른 사용자의 컨테이너(buzz-*, hermes-agent-3wig)와 공유합니다.
+#    이 파일은 준비만 해둔 것이고, 올리기 전에 반드시 확인을 받으세요.
+#
+# 사용법
+#   1) 저장소를 VPS 로 복사:  scp -r <repo> root@srv1686595.hstgr.cloud:/opt/ftc-mcp
+#   2) /opt/ftc-mcp/.env 작성 (아래 필수 변수)
+#   3) cd /opt/ftc-mcp && docker compose -f deploy/docker-compose.yml up -d --build
+#   4) 확인:  curl https://srv1686595.hstgr.cloud/ftc-mcp/healthz
+#   5) claude.ai 커넥터 URL: https://srv1686595.hstgr.cloud/ftc-mcp
+#      헤더: Authorization: Bearer <MCP_AUTH_TOKEN>
+#
+# .env 필수 변수
+#   FTC_SERVICE_KEY=...   data.go.kr 인증키
+#   MCP_AUTH_TOKEN=...    임의의 긴 랜덤 문자열 (없으면 컨테이너가 경고만 내고 무인증으로 열림)
+#   PUBLIC_HOST=srv1686595.hstgr.cloud
+
+services:
+  ftc-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: ftc-mcp
+    restart: unless-stopped
+    environment:
+      FTC_SERVICE_KEY: ${FTC_SERVICE_KEY:?FTC_SERVICE_KEY 가 필요합니다}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN 이 필요합니다 — 공개 엔드포인트를 무인증으로 열지 마세요}
+      PORT: "8765"
+    networks:
+      - ftc-mcp
+    labels:
+      - "traefik.enable=true"
+      # 기존 호스트명을 그대로 쓰고 경로로 분리한다 — 새 DNS 레코드가 필요 없다
+      - "traefik.http.routers.ftc-mcp.rule=Host(`${PUBLIC_HOST:-srv1686595.hstgr.cloud}`) && PathPrefix(`/ftc-mcp`)"
+      - "traefik.http.routers.ftc-mcp.entrypoints=websecure"
+      - "traefik.http.routers.ftc-mcp.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.ftc-mcp.middlewares=ftc-mcp-strip"
+      - "traefik.http.middlewares.ftc-mcp-strip.stripprefix.prefixes=/ftc-mcp"
+      - "traefik.http.services.ftc-mcp.loadbalancer.server.port=8765"
+      - "traefik.docker.network=ftc-mcp_ftc-mcp"
+
+networks:
+  ftc-mcp:
+    driver: bridge
