@@ -143,6 +143,18 @@ cloudflared tunnel route dns ftc-mcp ftc-mcp.<도메인>
 현재 `hbscom.com` 은 가비아 네임서버(`ns.gabia.co.kr`)라 Cloudflare 존이 아닙니다.
 이 방법을 쓰려면 도메인을 Cloudflare로 옮기거나 별도 도메인이 필요합니다.
 
+### 현재 운영 중인 주소 (2026-08-28 배포 완료)
+
+```
+https://srv1686595.hstgr.cloud/ftc-mcp
+```
+
+- 헬스체크: `GET /ftc-mcp/healthz` (무인증) → `{"ok":true,"version":"1.1.0",...}`
+- MCP 호출: 헤더 `Authorization: Bearer <MCP_AUTH_TOKEN>` 필요 (없으면 401)
+- 토큰 확인: `ssh root@srv1686595.hstgr.cloud "grep MCP_AUTH_TOKEN /opt/ftc-mcp/deploy/.env"`
+- 소스 갱신: VPS에서 `cd /opt/ftc-mcp && git pull && cd deploy && docker compose up -d --build`
+- `restart: unless-stopped` 이므로 VPS 재부팅 후에도 자동 기동됩니다.
+
 ### 방법 B — VPS Traefik 배포 (`deploy/`, 권장)
 
 `srv1686595.hstgr.cloud` 에 Traefik이 이미 80/443을 잡고 Let's Encrypt로 인증서를
