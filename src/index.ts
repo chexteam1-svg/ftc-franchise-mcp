@@ -35,6 +35,8 @@ interface ServiceMeta {
   url: string;
   name: string;
   dataset: string; // data.go.kr 데이터셋 ID (활용신청 링크용)
+  /** 연도 질의 파라미터명. 대부분 `yr` 이지만 brandInfo 는 `jngBizCrtraYr` 다. */
+  yrParam?: string;
 }
 
 const SVC: Record<string, ServiceMeta> = {
@@ -47,6 +49,9 @@ const SVC: Record<string, ServiceMeta> = {
     url: `${BASE}/FftcBrandRlsInfo2_Service/getBrandinfo`,
     name: "브랜드 목록 정보 제공 서비스",
     dataset: "15125467",
+    // ⚠ 이 서비스만 연도 파라미터가 `yr` 이 아니라 `jngBizCrtraYr`(가맹사업기준년도) 다.
+    // 틀리게 보내면 code 11 ESSENTIAL_PARAMETER_ERROR 가 떨어진다 (2026-09-14 확인).
+    yrParam: "jngBizCrtraYr",
   },
   areaOut: {
     url: `${BASE}/FftcAreaIndutyAvrStatsService/getAreaIndutyAvrOutStats`,
@@ -278,7 +283,7 @@ const pageSchema = {
 // ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
 // HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 function createMcpServer() {
-  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.1.1" });
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.1.2" });
 
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
   srv.registerTool(
@@ -556,8 +561,7 @@ function createMcpServer() {
       "공정위 가맹정보 브랜드 목록에서 가맹본부의 식별정보를 조회합니다. " +
       "사업자등록번호·법인등록번호·가맹본부대표자명·브랜드관리번호·가맹사업개시일자·주요상품명 등 " +
       "정보공개서의 '가맹본부 일반현황'에 해당하는 항목입니다. " +
-      "가맹 검토·제휴 실사에서 등록 여부와 본부 실체를 확인할 때 사용합니다. " +
-      "⚠️ 별도 활용신청이 필요한 서비스입니다 — 미신청 시 신청 방법을 안내합니다.",
+      "가맹 검토·제휴 실사에서 등록 여부와 본부 실체를 확인할 때 사용합니다.",
     inputSchema: {
       keyword: z.string().max(100).optional()
         .describe("브랜드명·법인명·대표자명 등 아무 항목에나 부분 일치하는 검색어 (예: '보돌', '미역')"),
@@ -571,7 +575,7 @@ function createMcpServer() {
   },
   async ({ keyword, yr, scan_rows, page_no, num_of_rows, response_format }) => {
     try {
-      const data = await callApi(SVC.brandInfo, { pageNo: 1, numOfRows: scan_rows, yr });
+      const data = await callApi(SVC.brandInfo, { pageNo: 1, numOfRows: scan_rows, [SVC.brandInfo.yrParam ?? "yr"]: yr });
       let rows = extractItems(data);
       const total = extractTotal(data) || rows.length;
 
@@ -615,7 +619,7 @@ function createMcpServer() {
     description:
       "연도·업종대분류 기준으로 지역별 가맹점 평균매출액과 면적단위 평균매출액을 조회합니다. " +
       "정보공개서의 '지역별 가맹점 평균매출액' 항목에 대응하는 통계로, 상권·입지 비교에 사용합니다. " +
-      "⚠️ 별도 활용신청이 필요한 서비스입니다 — 미신청 시 신청 방법을 안내합니다.",
+      "연도별로 값이 다르며 전국 17시도 × 업종중분류 조합이라 연도마다 건수는 같습니다.",
     inputSchema: {
       induty: z.enum(["외식", "도소매", "서비스"]).default("외식")
         .describe("업종 대분류 — 외식/도소매/서비스 중 하나 (서비스별로 오퍼레이션이 다릅니다)"),
@@ -630,7 +634,7 @@ function createMcpServer() {
   async ({ induty, yr, induty_lclas_cd, num_of_rows, response_format }) => {
     const svc = induty === "외식" ? SVC.areaOut : induty === "도소매" ? SVC.areaWhrt : SVC.areaSrvc;
     try {
-      const params: Record<string, string | number> = { pageNo: 1, numOfRows: num_of_rows, yr };
+      const params: Record<string, string | number> = { pageNo: 1, numOfRows: num_of_rows, [svc.yrParam ?? "yr"]: yr };
       if (induty_lclas_cd) params.indutyLclasCd = induty_lclas_cd;
 
       const data = await callApi(svc, params);
@@ -648,10 +652,20 @@ function createMcpServer() {
         `전체 ${total.toLocaleString()}건 중 ${items.length}건 표시`,
         "",
       ];
+      lines.push(
+        "| 지역 | 업종중분류 | 가맹점 평균매출 | 평당(3.3㎡) 매출 |",
+        "|------|----------|----------:|------------:|",
+      );
       for (const item of items) {
         const area = (item.areaNm ?? item.ctprvnNm ?? item.arNm ?? "(지역 미확인)") as string;
-        lines.push(`### ${area}`, ...renderFields(item as Record<string, unknown>), "");
+        // ⚠ 이 서비스의 `frcsCnt` 는 필드명과 달리 가맹점 수가 아니라
+        // 평균매출금액(천원)이다 — 공식 명세의 description 도 "평균매출금액" 이다.
+        // 그대로 뿌리면 "서울 한식 가맹점 445,418개" 로 읽힌다 (2026-09-14 확인).
+        const avg = Number(item.frcsCnt ?? 0);
+        const arUnit = Number(item.arUnitAvrgSlsAmt ?? 0);
+        lines.push(`| ${area} | ${item.indutyMlsfcNm ?? "-"} | ${fmtAmt(avg)} | ${fmtAmt(arUnit)} |`);
       }
+      lines.push("", "> 금액 단위는 API 응답의 `crrncyUnitCdNm` 기준 천원이며, 억원/만원으로 환산해 표시했습니다.");
 
       return { content: [{ type: "text", text: lines.join("\n") }] };
     } catch (e) {
@@ -690,7 +704,7 @@ function createMcpServer() {
       let 상태 = "✅ 정상";
       let 상세 = "";
       try {
-        const d = await callApi(svc, { pageNo: 1, numOfRows: 1, yr });
+        const d = await callApi(svc, { pageNo: 1, numOfRows: 1, [svc.yrParam ?? "yr"]: yr });
         상세 = `전체 ${extractTotal(d).toLocaleString()}건`;
       } catch (e) {
         if (e instanceof ApiAccessError) {
@@ -719,7 +733,7 @@ function createMcpServer() {
 
     const lines = [
       `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
-      `- 서버 버전: **1.1.1**`,
+      `- 서버 버전: **1.1.2**`,
       `- 인증키: ${keyState}`,
       `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
       "",
@@ -766,7 +780,7 @@ if (transport_arg === "http") {
     // 헬스체크는 인증 없이 응답한다 — Traefik·로드밸런서가 찔러볼 수 있어야 한다
     if (req.method === "GET" && req.url?.startsWith("/healthz")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "1.1.1", cachedYears: [...yearCache.keys()] }));
+      res.end(JSON.stringify({ ok: true, version: "1.1.2", cachedYears: [...yearCache.keys()] }));
       return;
     }
 
@@ -789,7 +803,7 @@ if (transport_arg === "http") {
     }));
   });
   httpServer.listen(port, "0.0.0.0", () => {
-    process.stderr.write(`FTC MCP server v1.1.1 running on port ${port}\n`);
+    process.stderr.write(`FTC MCP server v1.1.2 running on port ${port}\n`);
   });
 } else {
   const transport = new StdioServerTransport();

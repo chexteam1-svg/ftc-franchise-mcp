@@ -2,7 +2,7 @@
 
 공공데이터포털(data.go.kr) 공정거래위원회 가맹사업 API를 MCP 도구로 노출합니다.
 
-버전 **1.1.1** · 최종 점검 2026-09-14
+버전 **1.1.2** · 최종 점검 2026-09-14
 
 ---
 
@@ -14,8 +14,8 @@
 | `ftc_get_industry_summary` | 업종대분류별 브랜드 수·가맹점 수·평균매출 전수 집계 | ✅ 완료 |
 | `ftc_get_franchise_overview` | 가맹본부·브랜드·가맹점 전체 및 신규 등록 수 (전년 대비) | ✅ 완료 |
 | `ftc_compare_brands` | 여러 브랜드 나란히 비교 | ✅ 완료 |
-| `ftc_get_brand_registry` | 가맹본부 식별정보 (사업자등록번호·법인등록번호·대표자명·주요상품명) | ❌ 필요 |
-| `ftc_get_area_avg_sales` | 지역별 업종별 평균 매출액 / 면적단위 평균매출 | ❌ 필요 |
+| `ftc_get_brand_registry` | 가맹본부 식별정보 (사업자등록번호·법인등록번호·대표자명·주요상품명) | ✅ 완료 |
+| `ftc_get_area_avg_sales` | 지역별 업종별 평균 매출액 / 평당 매출 | ✅ 완료 |
 | `ftc_check_api_access` | 서비스별로 인증키가 실제 통하는지 진단 | — |
 
 **"MCP가 안 된다" 싶을 때 먼저 `ftc_check_api_access` 를 호출하세요.** 서버 연결
@@ -28,8 +28,8 @@
 | 서비스 | 엔드포인트 | 유형 | 상태 |
 |---|---|---|---|
 | 브랜드별 가맹점 현황 | `FftcBrandFrcsStatsService/getBrandFrcsStats` | REST | ✅ 활용신청 완료 |
-| 브랜드 목록 정보 | `FftcBrandRlsInfo2_Service/getBrandinfo` | REST | ❌ [활용신청](https://www.data.go.kr/data/15125467/openapi.do) |
-| 지역별 업종별 평균매출 | `FftcAreaIndutyAvrStatsService/getAreaIndutyAvr{Out,Whrt,Srvc}Stats` | REST | ❌ [활용신청](https://www.data.go.kr/data/15110302/openapi.do) |
+| 브랜드 목록 정보 | `FftcBrandRlsInfo2_Service/getBrandinfo` | REST | ✅ 활용신청 완료 (2026-09-14) |
+| 지역별 업종별 평균매출 | `FftcAreaIndutyAvrStatsService/getAreaIndutyAvr{Out,Whrt,Srvc}Stats` | REST | ✅ 활용신청 완료 (2026-09-14) |
 
 data.go.kr은 **서비스마다 활용신청이 따로 필요**합니다. 인증키는 하나여도, 신청하지
 않은 서비스는 `HTTP 403` + `SERVICE_KEY_IS_NOT_REGISTERED_ERROR (code 30)`을
@@ -188,3 +188,12 @@ HTTP 모드는 `MCP_AUTH_TOKEN` 이 설정되면 `Authorization: Bearer <token>`
 - `arUnitAvrgSlsAmt` 는 **3.3㎡(1평)당** 매출입니다. 검증: 메가엠지씨커피 362,621 ÷ 20,908 × 3.3 ≈ 57㎡(17평), 교촌치킨 694,300 ÷ 31,830 × 3.3 ≈ 72㎡(22평).
 - 면적단위 평균매출액은 브랜드 간 비교에 쓸 수 없습니다 (실제 영업면적 기준과
   기준점포면적 기준이 섞인 것으로 보임).
+- **연도 파라미터명이 서비스마다 다릅니다.** `brandInfo` 만 `jngBizCrtraYr`(가맹사업기준년도)이고
+  나머지는 `yr` 입니다. 틀리면 `code 11 ESSENTIAL_PARAMETER_ERROR` 가 떨어집니다 — 활용신청
+  누락(code 30)과 헷갈리기 쉬우니 코드를 구분하세요. `ServiceMeta.yrParam` 에 선언해 둡니다.
+- **지역별 평균매출 API 의 `frcsCnt` 는 가맹점 수가 아니라 평균매출금액(천원)입니다.**
+  공식 명세의 필드 설명도 "평균매출금액" 이에요. 그대로 뿌리면 "세종 한식 가맹점 445,418개"
+  로 읽힙니다. 1.1.2 부터 표로 렌더링하며 라벨을 고쳋습니다.
+- 지역별 평균매출은 **연도마다 `totalCount` 가 같습니다** (외식 255 = 17시도 × 업종중분류).
+  필터가 안 먹는 것처럼 보이지만 응답 `yr` 과 값은 정상적으로 달라집니다 (2026-09-14 확인).
+- 금액 단위는 지역별 API 응답의 `crrncyUnitCdNm` 이 `(단위 :천원)` 으로 직접 확인해줍니다.
