@@ -144,13 +144,16 @@ cloudflared tunnel route dns ftc-mcp ftc-mcp.<도메인>
 현재 `hbscom.com` 은 가비아 네임서버(`ns.gabia.co.kr`)라 Cloudflare 존이 아닙니다.
 이 방법을 쓰려면 도메인을 Cloudflare로 옮기거나 별도 도메인이 필요합니다.
 
-### 현재 운영 중인 주소 (2026-08-28 배포 완료)
+### 현재 운영 중인 주소 (2026-09-14 v1.2.1 재배포)
 
 ```
 https://srv1686595.hstgr.cloud/ftc-mcp
 ```
 
-- 헬스체크: `GET /ftc-mcp/healthz` (무인증) → `{"ok":true,"version":"1.1.0",...}`
+- 헬스체크: `GET /ftc-mcp/healthz` (무인증) → `{"ok":true,"version":"1.2.1",...}`
+- ⚠ `deploy/.env` 가 env 파일입니다. compose 는 자기 디렉터리의 `.env` 를 읽으므로
+  반드시 `cd /opt/ftc-mcp/deploy` 후에 `docker compose up -d --build` 를 실행하세요.
+  `/opt/ftc-mcp` 에서 `-f deploy/docker-compose.yml` 로 돌리면 키를 못 찾습니다.
 - MCP 호출: 헤더 `Authorization: Bearer <MCP_AUTH_TOKEN>` 필요 (없으면 401)
 - 토큰 확인: `ssh root@srv1686595.hstgr.cloud "grep MCP_AUTH_TOKEN /opt/ftc-mcp/deploy/.env"`
 - 소스 갱신: VPS에서 `cd /opt/ftc-mcp && git pull && cd deploy && docker compose up -d --build`
