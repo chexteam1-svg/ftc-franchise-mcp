@@ -751,7 +751,7 @@ function createMcpServer() {
 
     const lines = [
       `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
-      `- 서버 버전: **1.2.2**`,
+      `- 서버 버전: **Ver 1.2.2**`,
       `- 인증키: ${keyState}`,
       `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
       "",
