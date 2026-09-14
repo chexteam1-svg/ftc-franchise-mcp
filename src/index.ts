@@ -22,7 +22,10 @@ import { z } from "zod";
 const SERVICE_KEY = process.env.FTC_SERVICE_KEY ?? "";
 const BASE = "https://apis.data.go.kr/1130000";
 const DEFAULT_ROWS = 20;
-const CURRENT_YEAR = 2024; // 공정위 데이터는 보통 1~2년 전 기준이 최신
+const CURRENT_YEAR = 2025; // 2026-09-14 확인: 2020~2025 조회 가능, 2026은 0건
+// ⚠ yr=N 은 N년에 등록된 정보공개서라 매출은 N-1 사업연도 실적이다.
+// 검증: 교촌치킨 yr=2025 평균매출 7.27억 = 정보공개서 분석 보도의 2024년 실적과 일치,
+//       보돌미역 yr=2025 가맹점 50개 = 정보공개서 열람값 50개와 일치 (2026-09-14)
 
 // API 가 한 번에 허용하는 최대 건수. 11,834 는 INVALID_REQUEST_PARAMETER_ERROR,
 // 10,000 은 정상 — 전체 데이터(약 11.8천 건)를 2회 호출로 받는다.
@@ -283,7 +286,7 @@ const pageSchema = {
 // ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
 // HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 function createMcpServer() {
-  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.1.2" });
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.2.1" });
 
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
   srv.registerTool(
@@ -733,7 +736,7 @@ function createMcpServer() {
 
     const lines = [
       `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
-      `- 서버 버전: **1.1.2**`,
+      `- 서버 버전: **1.2.1**`,
       `- 인증키: ${keyState}`,
       `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
       "",
@@ -754,6 +757,201 @@ function createMcpServer() {
     );
 
     return { content: [{ type: "text", text: lines.join("\n") }] };
+  }
+);
+
+
+// ── 도구 8: 브랜드 연도별 추이 + 자동 검증 ──────────────────────────────────────
+// 한 해만 보면 조용히 틀린다. 2020~2025 를 훑어 결측·급변을 자동으로 표시한다.
+// 검증 근거는 README §6 참고 (연도 라벨, 0 결측, 면적 기준 변동).
+  srv.registerTool(
+  "ftc_get_brand_timeline",
+  {
+    title: "브랜드 연도별 추이 + 이상치 검증",
+    description:
+      "한 브랜드의 가맹점 수·평균매출·평당매출을 연도별로 나란히 보여주고, 그대로 쓰면 틀리는 값에 경고를 답니다. " +
+      "자동으로 잡아내는 것: (1) 값이 전부 0 인 해(폐업이 아니라 자료 누락), " +
+      "(2) 매출 대비 평당매출로 역산한 매장 면적이 급변한 해(가맹본부가 신고한 면적 기준이 바뀐 것), " +
+      "(3) 매출·가맹점 수 급변, (4) 통계에 아예 없는 해. " +
+      "숫자를 보고서에 옮기기 전에 이 도구로 먼저 확인하세요. " +
+      "연도 라벨 주의: API 의 yr=N 은 N년에 등록된 정보공개서라 매출은 N-1 사업연도 실적입니다.",
+    inputSchema: {
+      brand_nm: z.string().min(1).max(100)
+        .describe("브랜드명 (부분 일치, 예: '교촌치킨', '보돌미역')"),
+      corp_nm: z.string().max(100).optional()
+        .describe("같은 브랜드명이 여러 법인에 있을 때 법인명으로 좁히기"),
+      from_yr: z.string().regex(/^[0-9]{4}$/).default("2020").describe("시작 연도 (기본 2020)"),
+      to_yr: z.string().regex(/^[0-9]{4}$/).default(String(CURRENT_YEAR)).describe(`끝 연도 (기본 ${CURRENT_YEAR})`),
+      response_format: fmtSchema,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ brand_nm, corp_nm, from_yr, to_yr, response_format }) => {
+    try {
+      const y0 = Number(from_yr);
+      const y1 = Number(to_yr);
+      if (y1 < y0) return { content: [{ type: "text", text: "끝 연도가 시작 연도보다 앞섭니다." }], isError: true };
+      if (y1 - y0 > 10) return { content: [{ type: "text", text: "연도 범위는 최대 11년까지 지정하세요." }], isError: true };
+
+      const years = Array.from({ length: y1 - y0 + 1 }, (_, k) => String(y0 + k));
+      const kw = brand_nm.toLowerCase();
+      const corpKw = corp_nm ? corp_nm.toLowerCase() : "";
+
+      type Row = {
+        yr: string;
+        salesYr: string;
+        brandNm: string | null;
+        corpNm: string | null;
+        frcsCnt: number | null;
+        avrgSlsAmt: number | null;
+        arUnitAvrgSlsAmt: number | null;
+        areaPy: number | null;   // 매출 ÷ 평당매출 = 매장 면적(평). 면적 기준 변동 탐지용
+        flags: string[];
+      };
+
+      const rows: Row[] = [];
+      const candidates = new Set<string>();
+      let apiCalls = 0;
+
+      for (const yr of years) {
+        const data = await loadYear(yr);
+        apiCalls += data.apiCalls;
+
+        let hits = data.items.filter(i => (i.brandNm ?? "").toLowerCase().includes(kw));
+        if (corpKw) hits = hits.filter(i => (i.corpNm ?? "").toLowerCase().includes(corpKw));
+        for (const h of hits) candidates.add(`${h.brandNm} / ${h.corpNm}`);
+
+        // 부분 일치가 여러 건이면 정확히 같은 이름을 우선한다 (예: '교촌치킨' vs '교촌치킨딜리버리')
+        const exact = hits.filter(i => (i.brandNm ?? "").toLowerCase() === kw);
+        const pick = exact.length ? exact[0] : hits[0];
+
+        const salesYr = String(Number(yr) - 1);
+        if (!pick) {
+          rows.push({ yr, salesYr, brandNm: null, corpNm: null, frcsCnt: null, avrgSlsAmt: null,
+                      arUnitAvrgSlsAmt: null, areaPy: null, flags: ["미수록"] });
+          continue;
+        }
+
+        const area = pick.avrgSlsAmt > 0 && pick.arUnitAvrgSlsAmt > 0
+          ? pick.avrgSlsAmt / pick.arUnitAvrgSlsAmt
+          : null;
+
+        rows.push({
+          yr, salesYr,
+          brandNm: pick.brandNm, corpNm: pick.corpNm,
+          frcsCnt: pick.frcsCnt, avrgSlsAmt: pick.avrgSlsAmt, arUnitAvrgSlsAmt: pick.arUnitAvrgSlsAmt,
+          areaPy: area, flags: [],
+        });
+      }
+
+      // ── 이상치 판정 ──
+      // 직전 "정상" 행과만 비교한다. 결측 행을 기준으로 삼으면 경고가 줄줄이 번진다.
+      let prev: Row | null = null;
+      for (const r of rows) {
+        if (r.flags.includes("미수록")) continue;
+
+        if (!r.frcsCnt && !r.avrgSlsAmt) {
+          r.flags.push("결측(값 전부 0)");
+          continue;   // 결측 행은 비교 기준으로 쓰지 않는다
+        }
+        if (r.avrgSlsAmt === 0) r.flags.push("매출 0");
+        if (r.frcsCnt === 0) r.flags.push("가맹점 0");
+
+        // 같은 브랜드명을 다른 법인이 쓰는 경우가 있다 (예: '보돌미역' 2020년은 다른 법인).
+        // 그런 행끼리 증감을 계산하면 전부 가짜 경고가 된다 — 비교를 아예 건너뛴다.
+        if (prev && prev.corpNm !== r.corpNm) {
+          r.flags.push(`법인 다름 (앞해: ${prev.corpNm}) — 전년 비교 생략`);
+          prev = r;
+          continue;
+        }
+
+        if (prev) {
+          const chg = (a: number | null, b: number | null) =>
+            a && b ? (a - b) / b : null;
+
+          const dArea = chg(r.areaPy, prev.areaPy);
+          if (dArea !== null && Math.abs(dArea) >= 0.4) {
+            r.flags.push(`면적기준 변동 ${(dArea * 100).toFixed(0)}% (${prev.areaPy!.toFixed(1)}평 → ${r.areaPy!.toFixed(1)}평)`);
+          }
+          const dSls = chg(r.avrgSlsAmt, prev.avrgSlsAmt);
+          if (dSls !== null && Math.abs(dSls) >= 0.3) {
+            r.flags.push(`매출 급변 ${(dSls * 100).toFixed(0)}%`);
+          }
+          const dCnt = chg(r.frcsCnt, prev.frcsCnt);
+          if (dCnt !== null && Math.abs(dCnt) >= 0.5) {
+            r.flags.push(`가맹점 급변 ${(dCnt * 100).toFixed(0)}%`);
+          }
+        }
+        prev = r;
+      }
+
+      const found = rows.filter(r => !r.flags.includes("미수록"));
+      if (!found.length) {
+        return { content: [{ type: "text", text: [
+          `## ${brand_nm} — ${y0}~${y1}년 통계에 없습니다`,
+          "",
+          "가맹점 현황 통계에 수록되지 않은 브랜드입니다. **미등록이라는 뜻은 아닙니다** —",
+          "두 데이터셋의 수록 브랜드가 다릅니다 (2024년 기준 브랜드 목록 11,683건 / 가맹점 현황 11,834건,",
+          "브랜드명 정규화 후 겹치는 것은 10,183개). 파리바게뜨가 이 경우입니다.",
+          "",
+          "→ `ftc_get_brand_registry` 로 브랜드 목록 쪽에 있는지 교차 확인하세요.",
+        ].join("\n") }] };
+      }
+
+      const warned = rows.filter(r => r.flags.length).length;
+
+      if (response_format === "json") {
+        return { content: [{ type: "text", text: JSON.stringify({
+          brand_nm, corp_nm: corp_nm ?? null,
+          note: "yr=N 은 N년 등록 정보공개서 기준이므로 매출은 salesYr(N-1) 사업연도 실적입니다. 금액 단위는 천원.",
+          candidates: [...candidates], rows,
+        }, null, 2) }] };
+      }
+
+      const lines = [
+        `## ${found[found.length - 1].brandNm} — 연도별 추이 (${y0}~${y1})`,
+        "",
+        (() => {
+          const corps = [...new Set(found.map(f => f.corpNm))];
+          return corps.length === 1
+            ? `법인: ${corps[0]}`
+            : `법인: ${corps.join(" / ")} — ⚠️ **연도마다 법인이 다릅니다.** 동명의 다른 브랜드가 섞였으니 \`corp_nm\` 으로 지정하세요`;
+        })(),
+        `> ${apiCalls === 0 ? "전부 캐시" : `API ${apiCalls}회 호출`} · 경고 ${warned}건`,
+        "",
+        "| 등록연도 | 실적연도 | 법인 | 가맹점 수 | 평균매출 | 평당매출 | 역산 면적 | 확인 |",
+        "|--------:|--------:|------|--------:|--------:|--------:|--------:|------|",
+      ];
+      for (const r of rows) {
+        if (r.flags.includes("미수록")) {
+          lines.push(`| ${r.yr} | ${r.salesYr} | — | — | — | — | — | 통계 미수록 |`);
+          continue;
+        }
+        lines.push(
+          `| ${r.yr} | ${r.salesYr} | ${r.corpNm} | ${r.frcsCnt!.toLocaleString()}개 | ${fmtAmt(r.avrgSlsAmt!)} | ${fmtAmt(r.arUnitAvrgSlsAmt!)} | ` +
+          `${r.areaPy ? r.areaPy.toFixed(1) + "평" : "—"} | ${r.flags.length ? "⚠️ " + r.flags.join("; ") : "정상"} |`
+        );
+      }
+
+      lines.push(
+        "",
+        "**읽는 법**",
+        "- `등록연도`는 정보공개서가 등록된 해, `실적연도`가 그 매출이 실제로 발생한 사업연도입니다.",
+        "  보고서에는 실적연도로 적으세요 (예: \"2024 사업연도 평균매출\").",
+        "- `역산 면적` = 평균매출 ÷ 평당매출. 이 값이 상식 밖이거나 해마다 튀면",
+        "  평당매출을 **쓰지 마세요** — 가맹본부가 신고한 면적 기준이 바뀐 것입니다.",
+        "- `결측(값 전부 0)` 인 해는 폐업이 아니라 자료 누락입니다. 평균 계산에서 빼세요.",
+      );
+
+      if (candidates.size > 1) {
+        lines.push("", `> 이름이 비슷한 브랜드가 ${candidates.size}건 있습니다 — ${[...candidates].join(", ")}`,
+                       "> 다른 브랜드를 보려면 `corp_nm` 으로 법인을 지정하세요.");
+      }
+
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    } catch (e) {
+      return { content: [{ type: "text", text: handleError(e) }], isError: true };
+    }
   }
 );
 
@@ -780,7 +978,7 @@ if (transport_arg === "http") {
     // 헬스체크는 인증 없이 응답한다 — Traefik·로드밸런서가 찔러볼 수 있어야 한다
     if (req.method === "GET" && req.url?.startsWith("/healthz")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "1.1.2", cachedYears: [...yearCache.keys()] }));
+      res.end(JSON.stringify({ ok: true, version: "1.2.1", cachedYears: [...yearCache.keys()] }));
       return;
     }
 
@@ -803,7 +1001,7 @@ if (transport_arg === "http") {
     }));
   });
   httpServer.listen(port, "0.0.0.0", () => {
-    process.stderr.write(`FTC MCP server v1.1.2 running on port ${port}\n`);
+    process.stderr.write(`FTC MCP server v1.2.1 running on port ${port}\n`);
   });
 } else {
   const transport = new StdioServerTransport();
