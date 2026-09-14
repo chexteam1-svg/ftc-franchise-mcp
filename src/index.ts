@@ -286,7 +286,7 @@ const pageSchema = {
 // ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
 // HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 function createMcpServer() {
-  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.2.1" });
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.2.2" });
 
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
   srv.registerTool(
@@ -578,9 +578,24 @@ function createMcpServer() {
   },
   async ({ keyword, yr, scan_rows, page_no, num_of_rows, response_format }) => {
     try {
-      const data = await callApi(SVC.brandInfo, { pageNo: 1, numOfRows: scan_rows, [SVC.brandInfo.yrParam ?? "yr"]: yr });
-      let rows = extractItems(data);
-      const total = extractTotal(data) || rows.length;
+      // ⚠ 1페이지만 받으면 안 된다. 2024년 기준 11,683건인데 numOfRows 상한이 10,000 이라
+      // 마지막 1,683건을 조용히 놓쳐 “검색 결과가 없습니다” 로 답했다 (2026-09-14 확인: '바다칼국수').
+      // 미등록과 구분이 안 되므로 전수를 받는다. 추가 비용은 연도당 1회뿐이다.
+      const yrKey = SVC.brandInfo.yrParam ?? "yr";
+      const first = await callApi(SVC.brandInfo, { pageNo: 1, numOfRows: scan_rows, [yrKey]: yr });
+      const total = extractTotal(first);
+      let rows = extractItems(first);
+
+      const pages = total > scan_rows ? Math.ceil(total / scan_rows) : 1;
+      if (pages > 1) {
+        const rest = await Promise.all(
+          Array.from({ length: pages - 1 }, (_, k) => k + 2).map(pg =>
+            callApi(SVC.brandInfo, { pageNo: pg, numOfRows: scan_rows, [yrKey]: yr })
+          )
+        );
+        for (const r of rest) rows.push(...extractItems(r));
+      }
+      const scanned = rows.length;
 
       if (keyword) {
         const kw = keyword.toLowerCase();
@@ -591,7 +606,7 @@ function createMcpServer() {
       const start = (page_no - 1) * num_of_rows;
       const items = rows.slice(start, start + num_of_rows);
 
-      if (!items.length) return { content: [{ type: "text", text: `검색 결과가 없습니다. (${yr}년 전체 ${total.toLocaleString()}건 중 ${scan_rows.toLocaleString()}건 훑음)` }] };
+      if (!items.length) return { content: [{ type: "text", text: `검색 결과가 없습니다. (${yr}년 전체 ${total.toLocaleString()}건 전수 대조, ${scanned.toLocaleString()}건 수신)` }] };
 
       if (response_format === "json") {
         return { content: [{ type: "text", text: JSON.stringify({ yr, total, matched, count: items.length, items }, null, 2) }] };
@@ -599,7 +614,7 @@ function createMcpServer() {
 
       const lines = [
         `## 브랜드 등록 정보 (${yr}년)\n`,
-        `**${matched.toLocaleString()}건** 중 ${items.length}건 표시 · 전체 ${total.toLocaleString()}건`,
+        `**${matched.toLocaleString()}건** 중 ${items.length}건 표시 · 전체 ${total.toLocaleString()}건 전수 대조`,
         "",
       ];
       for (const item of items) {
@@ -736,7 +751,7 @@ function createMcpServer() {
 
     const lines = [
       `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
-      `- 서버 버전: **1.2.1**`,
+      `- 서버 버전: **1.2.2**`,
       `- 인증키: ${keyState}`,
       `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
       "",
@@ -978,7 +993,7 @@ if (transport_arg === "http") {
     // 헬스체크는 인증 없이 응답한다 — Traefik·로드밸런서가 찔러볼 수 있어야 한다
     if (req.method === "GET" && req.url?.startsWith("/healthz")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "1.2.1", cachedYears: [...yearCache.keys()] }));
+      res.end(JSON.stringify({ ok: true, version: "1.2.2", cachedYears: [...yearCache.keys()] }));
       return;
     }
 
@@ -1001,7 +1016,7 @@ if (transport_arg === "http") {
     }));
   });
   httpServer.listen(port, "0.0.0.0", () => {
-    process.stderr.write(`FTC MCP server v1.2.1 running on port ${port}\n`);
+    process.stderr.write(`FTC MCP server v1.2.2 running on port ${port}\n`);
   });
 } else {
   const transport = new StdioServerTransport();
