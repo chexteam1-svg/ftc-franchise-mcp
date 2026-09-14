@@ -77,8 +77,8 @@ interface FrcsItem {
   ctrtEndCnt: number;     // 계약 종료
   ctrtCncltnCnt: number;  // 계약 취소
   nmChgCnt: number;       // 상호 변경
-  avrgSlsAmt: number;     // 평균 매출액 (만원)
-  arUnitAvrgSlsAmt: number; // 면적단위 평균 매출액
+  avrgSlsAmt: number;     // 가맹점 평균 매출액 (단위: 천원)
+  arUnitAvrgSlsAmt: number; // 면적단위(3.3㎡=1평)당 평균 매출액 (단위: 천원)
 }
 
 // data.go.kr 게이트웨이 단계에서 반환하는 오류(활용신청 누락·트래픽 초과 등)
@@ -185,9 +185,13 @@ function handleError(e: unknown): string {
   return `⚠️ 알 수 없는 오류: ${String(e)}`;
 }
 
+// API 가 내려주는 금액은 모두 천원 단위다 (교촌치킨 2024 avrgSlsAmt 694,300 = 6.94억).
+// 이걸 만원으로 읽으면 10배 부풀려진다.
 function fmtAmt(val: number): string {
   if (!val) return "-";
-  return `${val.toLocaleString()}만원`;
+  const man = val / 10;                       // 천원 → 만원
+  if (man >= 10000) return `${(man / 10000).toFixed(2)}억원`;
+  return `${Math.round(man).toLocaleString()}만원`;
 }
 
 // 응답 필드명을 모르는 서비스용 — 값이 있는 필드만 그대로 나열한다
@@ -274,7 +278,7 @@ const pageSchema = {
 // ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
 // HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 function createMcpServer() {
-  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.1.0" });
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.1.1" });
 
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
   srv.registerTool(
@@ -340,7 +344,7 @@ function createMcpServer() {
           `- **업종**: ${item.indutyLclasNm} > ${item.indutyMlsfcNm}`,
           `- **가맹점 수**: ${item.frcsCnt.toLocaleString()}개`,
           `- **신규 등록**: ${item.newFrcsRgsCnt}개 | **계약 종료**: ${item.ctrtEndCnt}개 | **계약 취소**: ${item.ctrtCncltnCnt}개`,
-          `- **평균 매출액**: ${fmtAmt(item.avrgSlsAmt)} | **면적단위 평균**: ${fmtAmt(item.arUnitAvrgSlsAmt)}`,
+          `- **가맹점 평균매출**: ${fmtAmt(item.avrgSlsAmt)} | **평당(3.3㎡) 매출**: ${fmtAmt(item.arUnitAvrgSlsAmt)}`,
           "",
         );
       }
@@ -391,7 +395,7 @@ function createMcpServer() {
           총가맹점수: g.frcsCnt,
           신규: g.newCnt,
           종료: g.endCnt,
-          평균매출액: g.avrgSlsAmts.length ? Math.round(g.avrgSlsAmts.reduce((a, b) => a + b, 0) / g.avrgSlsAmts.length) : 0,
+          평균매출액_천원: g.avrgSlsAmts.length ? Math.round(g.avrgSlsAmts.reduce((a, b) => a + b, 0) / g.avrgSlsAmts.length) : 0,
         }))
         .sort((a, b) => b.총가맹점수 - a.총가맹점수);
 
@@ -403,11 +407,11 @@ function createMcpServer() {
         `## 업종별 가맹점 집계 (${yr}년)\n`,
         cacheNote(data),
         "",
-        "| 업종 | 브랜드 수 | 총 가맹점 | 신규 | 종료 | 평균매출(만원) |",
+        "| 업종 | 브랜드 수 | 총 가맹점 | 신규 | 종료 | 가맹점 평균매출 |",
         "|------|--------:|--------:|----:|----:|------------:|",
       ];
       for (const s of summary) {
-        lines.push(`| ${s.업종} | ${s.브랜드수.toLocaleString()} | ${s.총가맹점수.toLocaleString()} | ${s.신규.toLocaleString()} | ${s.종료.toLocaleString()} | ${s.평균매출액 ? s.평균매출액.toLocaleString() : "-"} |`);
+        lines.push(`| ${s.업종} | ${s.브랜드수.toLocaleString()} | ${s.총가맹점수.toLocaleString()} | ${s.신규.toLocaleString()} | ${s.종료.toLocaleString()} | ${fmtAmt(s.평균매출액_천원)} |`);
       }
 
       return { content: [{ type: "text", text: lines.join("\n") }] };
@@ -715,7 +719,7 @@ function createMcpServer() {
 
     const lines = [
       `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
-      `- 서버 버전: **1.1.0**`,
+      `- 서버 버전: **1.1.1**`,
       `- 인증키: ${keyState}`,
       `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
       "",
@@ -762,7 +766,7 @@ if (transport_arg === "http") {
     // 헬스체크는 인증 없이 응답한다 — Traefik·로드밸런서가 찔러볼 수 있어야 한다
     if (req.method === "GET" && req.url?.startsWith("/healthz")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "1.1.0", cachedYears: [...yearCache.keys()] }));
+      res.end(JSON.stringify({ ok: true, version: "1.1.1", cachedYears: [...yearCache.keys()] }));
       return;
     }
 
@@ -785,7 +789,7 @@ if (transport_arg === "http") {
     }));
   });
   httpServer.listen(port, "0.0.0.0", () => {
-    process.stderr.write(`FTC MCP server v1.1.0 running on port ${port}\n`);
+    process.stderr.write(`FTC MCP server v1.1.1 running on port ${port}\n`);
   });
 } else {
   const transport = new StdioServerTransport();
