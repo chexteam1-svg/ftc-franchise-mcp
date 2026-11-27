@@ -2,7 +2,7 @@
 
 공공데이터포털(data.go.kr) 공정거래위원회 가맹사업 API를 MCP 도구로 노출합니다.
 
-**Ver 1.2.2** · 최종 점검 2026-09-14
+**Ver 1.2.3** · 최종 점검 2026-11-27
 
 ---
 
@@ -181,6 +181,14 @@ curl https://srv1686595.hstgr.cloud/ftc-mcp/healthz
 HTTP 모드는 `MCP_AUTH_TOKEN` 이 설정되면 `Authorization: Bearer <token>` 을
 요구합니다 (`/healthz` 만 예외). 토큰이 없으면 경고만 내고 무인증으로 열리는데,
 공개 주소에 그렇게 두면 아무나 인증키의 일일 트래픽을 소진시킬 수 있습니다.
+
+### MCP 는 `/mcp` 와 `/` 에서만 받는다 (1.2.3)
+
+1.2.2 까지는 주소를 가리지 않고 모든 요청을 MCP 로 넘겨 `/.well-known/oauth-protected-resource`
+같은 경로에도 200(SSE)을 돌려줬습니다. claude.ai 는 연결 전에 이 경로를 물어 로그인 필요
+여부를 보는데, 200 이 오자 OAuth 서버로 착각해 **"Franchise 공정위 로그인 서비스에
+등록하지 못했습니다"** 로 연결이 막혔습니다(2026-11-27). 지금은 `/mcp`(Render)·`/`(VPS,
+Traefik 이 `/ftc-mcp` 를 떼고 넘김)만 MCP 로 받고, 나머지는 404, GET 은 405 입니다.
 
 ---
 

@@ -19,6 +19,7 @@ import { createServer } from "http";
 import { z } from "zod";
 
 // ── 설정 ──────────────────────────────────────────────────────────────────────
+const VERSION = "1.2.3";
 const SERVICE_KEY = process.env.FTC_SERVICE_KEY ?? "";
 const BASE = "https://apis.data.go.kr/1130000";
 const DEFAULT_ROWS = 20;
@@ -286,7 +287,7 @@ const pageSchema = {
 // ── MCP 서버 생성 함수 ─────────────────────────────────────────────────────────
 // HTTP 모드에서 요청마다 새 인스턴스를 생성해야 "Already connected" 오류를 방지할 수 있음
 function createMcpServer() {
-  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: "1.2.2" });
+  const srv = new McpServer({ name: "ftc-franchise-mcp-server", version: VERSION });
 
 // ── 도구 1: 브랜드별 가맹점 현황 검색 ──────────────────────────────────────────
   srv.registerTool(
@@ -751,7 +752,7 @@ function createMcpServer() {
 
     const lines = [
       `## FTC MCP API 접근 상태 (${yr}년 기준)\n`,
-      `- 서버 버전: **Ver 1.2.2**`,
+      `- 서버 버전: **Ver ${VERSION}**`,
       `- 인증키: ${keyState}`,
       `- 연도 캐시: ${yearCache.size}개 연도 적재 (TTL 6시간)`,
       "",
@@ -990,10 +991,22 @@ if (transport_arg === "http") {
   }
 
   const httpServer = createServer(async (req, res) => {
+    const path = (req.url ?? "/").split("?")[0].replace(/\/+$/, "") || "/";
+
     // 헬스체크는 인증 없이 응답한다 — Traefik·로드밸런서가 찔러볼 수 있어야 한다
-    if (req.method === "GET" && req.url?.startsWith("/healthz")) {
+    if (req.method === "GET" && path === "/healthz") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "1.2.2", cachedYears: [...yearCache.keys()] }));
+      res.end(JSON.stringify({ ok: true, version: VERSION, cachedYears: [...yearCache.keys()] }));
+      return;
+    }
+
+    // MCP 는 "/mcp"(Render) 와 "/"(VPS — Traefik 이 /ftc-mcp 를 떼고 넘긴다) 에서만 받는다.
+    // 1.2.2 까지는 모든 경로를 MCP 로 넘겨 /.well-known/oauth-* 에도 200(SSE)을 돌려줬고,
+    // claude.ai 가 이를 OAuth 서버로 착각해 "로그인 서비스에 등록하지 못했습니다" 로
+    // 연결이 막혔다 (2026-11-27). 그 밖의 경로는 404 여야 "로그인 없음" 으로 읽힌다.
+    if (path !== "/mcp" && path !== "/") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
       return;
     }
 
@@ -1006,17 +1019,33 @@ if (transport_arg === "http") {
       }
     }
 
+    if (req.method !== "POST") {
+      // 상태 없는(stateless) 모드라 GET 스트림·DELETE 세션은 쓰지 않는다.
+      // 예전엔 GET 에 SSE 를 열어 둔 채 1분씩 붙잡고 있었다.
+      res.writeHead(405, { "content-type": "application/json", allow: "POST" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }));
+      return;
+    }
+
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    await new Promise(resolve => req.on("end", resolve));
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body || "{}");
+    } catch {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null }));
+      return;
+    }
+
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     const srv = createMcpServer(); // 요청마다 새 인스턴스 생성
     await srv.connect(transport);
-    await transport.handleRequest(req, res, await new Promise(resolve => {
-      let body = "";
-      req.on("data", chunk => body += chunk);
-      req.on("end", () => resolve(JSON.parse(body || "{}")));
-    }));
+    await transport.handleRequest(req, res, parsed);
   });
   httpServer.listen(port, "0.0.0.0", () => {
-    process.stderr.write(`FTC MCP server v1.2.2 running on port ${port}\n`);
+    process.stderr.write(`FTC MCP server v${VERSION} running on port ${port}\n`);
   });
 } else {
   const transport = new StdioServerTransport();

@@ -1,6 +1,6 @@
 {
   "name": "ftc-franchise-mcp-server",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "공정거래위원회 가맹사업 정보 MCP 서버 (data.go.kr)",
   "type": "module",
   "main": "dist/index.js",
